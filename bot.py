@@ -10,6 +10,9 @@ import zipfile
 import asyncio
 import sys
 import time
+import ssl
+import socket
+import threading
 import datetime as dt
 from zoneinfo import ZoneInfo
 import logging
@@ -2964,7 +2967,9 @@ def _send_email(to_addr: str, subject: str, body: str, attachments: list | None 
         server.sendmail(GMAIL_ADDRESS, recipients, msg.as_string())
 
 
-_gdrive_service = None  # 매번 새로 로그인하지 않도록 한 번 만든 클라이언트를 재사용
+_gdrive_creds = None  # 매번 새로 로그인하지 않도록 한 번 만든 로그인 정보를 재사용
+_gdrive_thread_local = threading.local()  # 작업 스레드별 드라이브 클라이언트
+_GDRIVE_SVC_MAX_AGE = 300  # 초: 이보다 오래된 클라이언트(연결)는 새로 만듦
 
 
 def _get_gdrive_service():
@@ -2973,9 +2978,22 @@ def _get_gdrive_service():
     유진님 개인 계정(bubal5503@gmail.com)의 OAuth refresh token으로 인증함 - 그 계정의
     드라이브 용량을 그대로 씀. refresh token은 처음 한 번만 발급받아 Render 환경변수에
     저장해두면, access token은 만료될 때마다 이 코드가 자동으로 갱신함(재로그인 불필요)."""
-    global _gdrive_service
-    if _gdrive_service is not None:
-        return _gdrive_service
+    # 연결(클라이언트)은 작업 스레드마다 따로 만들고, 몇 분 지나면 새로 만듦(2026-11-30).
+    # 예전엔 하나를 모든 작업이 계속 같이 써서, 오래 쉬다 끊긴 연결을 다시 쓰거나
+    # 두 작업이 동시에 쓰다가 SSLEOFError(보안 연결 중간 끊김)가 났음.
+    # 로그인 정보(creds)는 한 번만 만들어 재사용(access token 만료 시 자동 갱신).
+    global _gdrive_creds
+    local = _gdrive_thread_local
+    if getattr(local, "svc", None) is not None and time.monotonic() - local.made < _GDRIVE_SVC_MAX_AGE:
+        return local.svc
+    if _gdrive_creds is not None:
+        try:
+            local.svc = _gdrive_build("drive", "v3", credentials=_gdrive_creds, cache_discovery=False)
+            local.made = time.monotonic()
+            return local.svc
+        except Exception:
+            logger.exception("구글 드라이브 클라이언트 재생성 중 오류")
+            return None
     if not (
         GDRIVE_OAUTH_CLIENT_ID and GDRIVE_OAUTH_CLIENT_SECRET and GDRIVE_OAUTH_REFRESH_TOKEN
         and GDRIVE_FOLDER_ID and _gdrive_build
@@ -3000,8 +3018,10 @@ def _get_gdrive_service():
             # 2026-09-22). scopes를 안 넘기면 refresh token에 저장된 범위를 그대로 씀.
         )
         creds.refresh(_gdrive_auth_request())
-        _gdrive_service = _gdrive_build("drive", "v3", credentials=creds)
-        return _gdrive_service
+        _gdrive_creds = creds
+        local.svc = _gdrive_build("drive", "v3", credentials=creds, cache_discovery=False)
+        local.made = time.monotonic()
+        return local.svc
     except Exception:
         logger.exception("구글 드라이브 연결 중 오류")
         return None
@@ -4711,11 +4731,44 @@ def _claims_run_once() -> list[dict] | None:
     return added
 
 
+def _is_transient_net_error(e: BaseException) -> bool:
+    """잠깐 기다렸다 다시 하면 되는 통신 오류인지(SSLEOFError, 연결 끊김, 시간초과, 구글 5xx/429 등)."""
+    if isinstance(e, (ssl.SSLError, ConnectionError, TimeoutError, socket.timeout, imaplib.IMAP4.abort)):
+        return True
+    if type(e).__module__.startswith("httplib2"):
+        return True
+    status = getattr(getattr(e, "resp", None), "status", None)  # googleapiclient HttpError
+    try:
+        return int(status) in (429, 500, 502, 503, 504)
+    except (TypeError, ValueError):
+        return False
+
+
+def _run_dropping_gdrive_on_error(fn):
+    """작업 스레드 안에서 fn 실행. 오류가 나면 그 스레드의 드라이브 연결을 버려서
+    다음 시도는 새 연결로 하게 함."""
+    try:
+        return fn()
+    except Exception:
+        _gdrive_thread_local.svc = None
+        raise
+
+
 async def check_livestock_claims(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not GMAIL_ADDRESS or not GMAIL_APP_PASSWORD:
         return
     try:
-        added = await asyncio.to_thread(_claims_run_once)
+        # 일시적인 통신 끊김(SSLEOFError 등)은 잠깐 쉬고 최대 3번까지 다시 시도.
+        # 재시도해도 같은 메일이 두 번 기재되지 않음(이미 기재된 개체는 _claims_apply가 건너뜀).
+        for attempt in range(3):
+            try:
+                added = await asyncio.to_thread(_run_dropping_gdrive_on_error, _claims_run_once)
+                break
+            except Exception as e:
+                if attempt == 2 or not _is_transient_net_error(e):
+                    raise
+                logger.warning("사고접수: 일시적 통신 오류(%s), %d초 후 재시도", type(e).__name__, 5 * (attempt + 1))
+                await asyncio.sleep(5 * (attempt + 1))
     except Exception as e:
         logger.exception("사고접수 자동 기재 중 오류")
         await _send_message_retrying(
