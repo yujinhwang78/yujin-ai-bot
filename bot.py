@@ -4518,7 +4518,9 @@ def _claims_fmt_id(v) -> str:
 
 def _claims_parse_mail(body: str) -> dict | None:
     def grab(label):
-        m = re.search(label + r"\s*[:：]\s*(.+?)(?:\s*🐄|\n|$)", body)
+        # 한 줄에 여러 항목이 붙어 오는 메일(예: '📂 발생구분: 긴급출하 🏡 발생농장: 양림 🐄 개체번호: ...')도
+        # 있어서, 다음 항목의 이모지나 '항목명:' 앞에서 끊음(2026-12-03 양림 긴급출하 건)
+        m = re.search(label + r"\s*[:：]\s*(.+?)(?=\s*(?:[🐄🏡📂📆📝🕒🧑📌]|[가-힣]+\s*[:：])|\n|$)", body)
         return m.group(1).strip() if m else ""
     kind = grab("발생구분")
     farm = grab("발생농장")
@@ -4538,7 +4540,7 @@ def _claims_parse_mail(body: str) -> dict | None:
 def _claims_fetch_mails() -> list[dict]:
     """최근 CLAIMS_LOOKBACK_DAYS일 동안 온 사고접수 메일을 읽어서 파싱해 반환(오래된 순)."""
     since = (dt.datetime.now(KST) - dt.timedelta(days=CLAIMS_LOOKBACK_DAYS)).strftime("%d-%b-%Y")
-    imap = imaplib.IMAP4_SSL("imap.gmail.com")
+    imap = imaplib.IMAP4_SSL("imap.gmail.com", timeout=60)  # 연결이 멈춰도 무한정 기다리지 않게
     out = []
     try:
         imap.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
@@ -4762,8 +4764,14 @@ async def check_livestock_claims(context: ContextTypes.DEFAULT_TYPE) -> None:
         # 재시도해도 같은 메일이 두 번 기재되지 않음(이미 기재된 개체는 _claims_apply가 건너뜀).
         for attempt in range(3):
             try:
-                added = await asyncio.to_thread(_run_dropping_gdrive_on_error, _claims_run_once)
+                # 통신이 멈춰 한 차례가 끝나지 않으면 다음 차례들이 전부 건너뛰어지므로(2026-12-03 양림 건)
+                # 5분이 넘으면 이번 차례는 포기하고 10분 뒤 다음 차례에 다시 함
+                added = await asyncio.wait_for(
+                    asyncio.to_thread(_run_dropping_gdrive_on_error, _claims_run_once), timeout=300)
                 break
+            except asyncio.TimeoutError:
+                logger.warning("사고접수: 5분 넘게 응답이 없어 이번 차례는 건너뜀(다음 차례에 다시 시도)")
+                return
             except Exception as e:
                 if attempt == 2 or not _is_transient_net_error(e):
                     raise
