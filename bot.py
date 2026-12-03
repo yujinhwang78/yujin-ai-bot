@@ -4696,6 +4696,370 @@ def _claims_apply(wb, mails: list[dict]) -> list[dict]:
     return added
 
 
+# ── 메모리 절약형 사고접수 기재 (2026-12-03) ──────────────────────────────────────────────
+# 「26년 계약리스트」가 커져서(9~11월환급 등 7,500행 시트 여러 개) openpyxl로 통째로 열면
+# Render 메모리(512MB)를 넘어 봇이 3분마다 재시작됐음(12/3 양림 긴급출하 건 미기재 원인).
+# 그래서 조회는 read_only(스트리밍)로 하고, 쓰기는 xlsx(zip) 안에서 사고내역 시트와 표시할 개체 행만
+# XML로 직접 고친 뒤 나머지 파일은 그대로 다시 묶음. 메모리는 수십 MB 수준.
+import html as _html
+
+_XL_CELL_RE = re.compile(r'<c r="([A-Z]+)(\d+)"([^>]*?)(?:/>|>(.*?)</c>)', re.S)
+
+
+def _xl_col_idx(letters: str) -> int:
+    n = 0
+    for ch in letters:
+        n = n * 26 + (ord(ch) - 64)
+    return n
+
+
+def _xl_col_letter(n: int) -> str:
+    s = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _xl_sheet_paths(zf) -> dict:
+    """시트 이름 -> zip 안의 시트 XML 경로."""
+    wbx = zf.read("xl/workbook.xml").decode("utf-8")
+    rels = zf.read("xl/_rels/workbook.xml.rels").decode("utf-8")
+    rid2t = {}
+    for m in re.finditer(r"<Relationship\b[^>]*>", rels):
+        tag = m.group(0)
+        i = re.search(r'\bId="([^"]+)"', tag)
+        t = re.search(r'\bTarget="([^"]+)"', tag)
+        if i and t:
+            rid2t[i.group(1)] = t.group(1)
+    out = {}
+    for m in re.finditer(r"<sheet\b[^>]*>", wbx):
+        tag = m.group(0)
+        n = re.search(r'\bname="([^"]*)"', tag)
+        r = re.search(r'\br:id="([^"]+)"', tag)
+        if not (n and r and r.group(1) in rid2t):
+            continue
+        t = rid2t[r.group(1)]
+        t = t[1:] if t.startswith("/") else ("xl/" + t if not t.startswith("xl/") else t)
+        out[_html.unescape(n.group(1))] = t
+    return out
+
+
+class _XlRedStyles:
+    """styles.xml에 '같은 서식 + 빨간 글씨' 셀 서식을 만들어 주고 번호를 돌려줌(같은 건 재사용)."""
+
+    def __init__(self, xml: str):
+        self.xml = xml
+        fm = re.search(r"(<fonts\b[^>]*>)(.*?)(</fonts>)", xml, re.S)
+        xm = re.search(r"(<cellXfs\b[^>]*>)(.*?)(</cellXfs>)", xml, re.S)
+        self.fonts = re.findall(r"<font\b[^>]*?/>|<font\b[^>]*?>.*?</font>", fm.group(2), re.S)
+        self.xfs = re.findall(r"<xf\b[^>]*?/>|<xf\b[^>]*?>.*?</xf>", xm.group(2), re.S)
+        self.n_fonts0, self.n_xfs0 = len(self.fonts), len(self.xfs)
+        self.cache = {}
+
+    def red(self, s: int) -> int:
+        if s in self.cache:
+            return self.cache[s]
+        xf = self.xfs[s] if 0 <= s < len(self.xfs) else self.xfs[0]
+        fm = re.search(r'\bfontId="(\d+)"', xf)
+        fid = int(fm.group(1)) if fm else 0
+        font = self.fonts[fid] if fid < len(self.fonts) else self.fonts[0]
+        if font.endswith("/>") and "</font>" not in font:
+            red_font = '<font><color rgb="FFFF0000" /></font>'
+        else:
+            red_font = re.sub(r"<color\b[^>]*/>|<color\b[^>]*>.*?</color>", "", font, flags=re.S)
+            red_font = red_font.replace("</font>", '<color rgb="FFFF0000" /></font>')
+        if red_font in self.fonts:
+            new_fid = self.fonts.index(red_font)
+        else:
+            self.fonts.append(red_font)
+            new_fid = len(self.fonts) - 1
+        head = re.match(r"<xf\b[^>]*?(?=/?>)", xf).group(0)
+        rest = xf[len(head):]
+        head = re.sub(r'\s(?:fontId|applyFont)="[^"]*"', "", head)
+        head += f' fontId="{new_fid}" applyFont="1"'
+        new_xf = head + rest
+        if new_xf in self.xfs:
+            idx = self.xfs.index(new_xf)
+        else:
+            self.xfs.append(new_xf)
+            idx = len(self.xfs) - 1
+        self.cache[s] = idx
+        return idx
+
+    def changed(self) -> bool:
+        return len(self.fonts) != self.n_fonts0 or len(self.xfs) != self.n_xfs0
+
+    def dump(self) -> str:
+        x = self.xml
+        x = re.sub(r"(<fonts\b[^>]*>)(.*?)(</fonts>)",
+                   lambda m: re.sub(r'count="\d+"', f'count="{len(self.fonts)}"', m.group(1)) + "".join(self.fonts) + m.group(3),
+                   x, count=1, flags=re.S)
+        x = re.sub(r"(<cellXfs\b[^>]*>)(.*?)(</cellXfs>)",
+                   lambda m: re.sub(r'count="\d+"', f'count="{len(self.xfs)}"', m.group(1)) + "".join(self.xfs) + m.group(3),
+                   x, count=1, flags=re.S)
+        return x
+
+
+def _xl_cell_xml(ref: str, attrs: dict, inner) -> str:
+    a = "".join(f' {k}="{v}"' for k, v in attrs.items())
+    return f'<c r="{ref}"{a}/>' if inner is None else f'<c r="{ref}"{a}>{inner}</c>'
+
+
+def _xl_patch_row(row_xml: str | None, rownum: int, sets: dict, red_upto: int, styles,
+                  fallback_styles: dict) -> str:
+    """한 행(<row>…</row>)을 고침. sets: {열번호: ('n'|'s'|'f', 값)}, red_upto>0이면 A열~그 열 빨간 글씨."""
+    if row_xml is None:
+        head, body = f'<row r="{rownum}">', ""
+    else:
+        hm = re.match(r"<row\b[^>]*?(/?)>", row_xml)
+        if hm.group(1):  # <row .../>
+            head, body = hm.group(0)[:-2].rstrip() + ">", ""
+        else:
+            head, body = hm.group(0), row_xml[hm.end():-len("</row>")]
+    cells = {}
+    for m in _XL_CELL_RE.finditer(body):
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(3)))
+        cells[_xl_col_idx(m.group(1))] = [attrs, m.group(4)]
+    for col, (kind, val) in sets.items():
+        attrs, _ = cells.get(col, [{}, None])
+        attrs = {k: v for k, v in attrs.items() if k != "t"}
+        if "s" not in attrs and col in fallback_styles:
+            attrs["s"] = fallback_styles[col]
+        if kind == "n":
+            attrs["t"] = "n"
+            inner = f"<v>{val}</v>"
+        elif kind == "s":
+            attrs["t"] = "inlineStr"
+            inner = f"<is><t>{_html.escape(str(val), quote=False)}</t></is>"
+        else:  # 수식
+            inner = f"<f>{_html.escape(str(val), quote=False)}</f><v />"
+        cells[col] = [attrs, inner]
+    if red_upto and styles is not None:
+        for col in range(1, red_upto + 1):
+            attrs, inner = cells.get(col, [{}, None])
+            attrs = dict(attrs)
+            attrs["s"] = str(styles.red(int(attrs.get("s", 0) or 0)))
+            cells[col] = [attrs, inner]
+    out = "".join(_xl_cell_xml(f"{_xl_col_letter(c)}{rownum}", a, i) for c, (a, i) in sorted(cells.items()))
+    return head + out + "</row>"
+
+
+def _xl_patch_sheet(xml: str, rows: dict, styles, fallback_rows: dict | None = None) -> str:
+    """rows: {행번호: (sets, red_upto)}. 행이 없으면 순서에 맞게 새로 끼워 넣음."""
+    for rownum in sorted(rows):
+        sets, red_upto = rows[rownum]
+        fallback = (fallback_rows or {}).get(rownum, {})
+        m = re.search(rf'<row r="{rownum}"[\s>/]', xml)
+        if m:
+            start = m.start()
+            gt = xml.index(">", start)
+            end = gt + 1 if xml[gt - 1] == "/" else xml.index("</row>", start) + len("</row>")
+            new = _xl_patch_row(xml[start:end], rownum, sets, red_upto, styles, fallback)
+            xml = xml[:start] + new + xml[end:]
+        else:
+            new = _xl_patch_row(None, rownum, sets, red_upto, styles, fallback)
+            pos = None
+            for rm in re.finditer(r'<row r="(\d+)"', xml):
+                if int(rm.group(1)) > rownum:
+                    pos = rm.start()
+                    break
+            if pos is None:
+                if "<sheetData/>" in xml:
+                    xml = xml.replace("<sheetData/>", "<sheetData>" + new + "</sheetData>", 1)
+                    continue
+                pos = xml.index("</sheetData>")
+            xml = xml[:pos] + new + xml[pos:]
+    return xml
+
+
+def _xl_row_styles(xml: str, rownum: int) -> dict:
+    """한 행의 열번호 -> 셀서식번호(s)."""
+    m = re.search(rf'<row r="{rownum}"[\s>/]', xml)
+    if not m:
+        return {}
+    gt = xml.index(">", m.start())
+    if xml[gt - 1] == "/":
+        return {}
+    body = xml[gt + 1:xml.index("</row>", m.start())]
+    out = {}
+    for cm in _XL_CELL_RE.finditer(body):
+        s = re.search(r'\bs="(\d+)"', cm.group(3))
+        if s:
+            out[_xl_col_idx(cm.group(1))] = s.group(1)
+    return out
+
+
+def _claims_index(wb_ro) -> dict:
+    """read_only 통합문서에서 조회용 색인을 한 번에 만듦(시트를 한 줄씩 읽어서 메모리를 거의 안 씀)."""
+    def g(row, i):
+        return row[i] if i < len(row) else None
+    idx = {"apr": {}, "chu": [], "farm_by_mgmt": {}, "farm_rows": [], "claims": []}
+    if "4월갱신시개체별" in wb_ro.sheetnames:
+        for r, row in enumerate(wb_ro["4월갱신시개체별"].iter_rows(min_row=2, max_col=21, values_only=True), start=2):
+            k = _claims_norm_id(g(row, 3))
+            if k and k not in idx["apr"] and "재가입" in str(g(row, 13) or "") and isinstance(g(row, 14), (int, float)):
+                idx["apr"][k] = {"farm": g(row, 12) or g(row, 4), "amount": g(row, 14), "mgmt": g(row, 11),
+                                 "mark": ("4월갱신시개체별", r, 21)}
+    for name in reversed(wb_ro.sheetnames):
+        if "추징" not in name:
+            continue
+        d = {}
+        for r, row in enumerate(wb_ro[name].iter_rows(min_row=2, max_col=20, values_only=True), start=2):
+            k = _claims_norm_id(g(row, 2))
+            if k and k not in d and isinstance(g(row, 15), (int, float)):
+                d[k] = {"farm": g(row, 1), "amount": g(row, 15), "mgmt": g(row, 10), "mark": (name, r, 20)}
+        idx["chu"].append(d)
+    if "농장리스트" in wb_ro.sheetnames:
+        for row in wb_ro["농장리스트"].iter_rows(min_row=4, max_col=15, values_only=True):
+            idx["farm_rows"].append(tuple(row) + (None,) * (15 - len(row)))
+    idx["claims"] = [tuple(row) + (None,) * (13 - len(row))
+                     for row in wb_ro[CLAIMS_SHEET].iter_rows(min_row=1, max_col=13, values_only=True)]
+    return idx
+
+
+def _claims_lookup_idx(idx: dict, animal_norm: str) -> dict:
+    """_claims_lookup과 같은 규칙(4월갱신 → 월별추징 → 농장리스트 증권번호)으로 색인에서 찾음."""
+    info = {"farm": None, "amount": None, "mgmt": None, "policy": None, "mark": None}
+    hit = idx["apr"].get(animal_norm)
+    if hit:
+        info.update(hit)
+    if info["amount"] in (None, ""):
+        for d in idx["chu"]:
+            h = d.get(animal_norm)
+            if h:
+                info.update(farm=info["farm"] or h["farm"], amount=h["amount"],
+                            mgmt=info["mgmt"] or h["mgmt"], mark=h["mark"])
+                break
+    if info["mgmt"] is not None:
+        cands = [row for row in idx["farm_rows"]
+                 if row[14] is not None and str(row[14]).strip() == str(info["mgmt"]).strip() and row[8]]
+        pick = None
+        if len(cands) == 1:
+            pick = cands[0]
+        elif cands:
+            pick = next((c for c in cands if str(c[2]).strip() == str(info["farm"]).strip()), None)
+        if pick:
+            info["policy"] = pick[8]
+            info["farm"] = pick[2] if len(cands) == 1 else info["farm"]
+    return info
+
+
+def _claims_policy_by_farm_idx(idx: dict, farm_name) -> tuple:
+    name = str(farm_name or "").strip()
+    if not name:
+        return None, None
+    hits = [row for row in idx["farm_rows"] if row[8] and str(row[2] or "").strip() == name]
+    if len(hits) == 1:
+        return hits[0][2], hits[0][8]
+    return None, None
+
+
+def _claims_apply_lite(content: bytes, mails: list[dict]) -> tuple:
+    """사고내역에 아직 없는 메일 건을 기재한 새 xlsx 바이트와 기재 목록을 돌려줌(새로 쓸 게 없으면 바이트는 None)."""
+    wb_ro = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=False)
+    try:
+        idx = _claims_index(wb_ro)
+    finally:
+        wb_ro.close()
+    rows = idx["claims"]  # rows[r-1] = r행 (A~M)
+
+    def cv(r, c):
+        return rows[r - 1][c - 1] if 1 <= r <= len(rows) else None
+
+    existing, total_row = set(), None
+    for r in range(4, len(rows) + 1):
+        if str(cv(r, 2) or "").strip() == "지급 보험금":
+            total_row = r
+            break
+        n = _claims_norm_id(cv(r, 3))
+        if n:
+            existing.add(n)
+    used_rows = set()
+    claim_rows, mark_rows, added = {}, {}, []
+    for m in mails:
+        key = _claims_norm_id(m["animal"])
+        if key in existing:
+            continue
+        last = total_row or len(rows) + 1
+        target = None
+        for r in range(4, last):
+            if r not in used_rows and all(cv(r, c) in (None, "") for c in range(2, 11)):
+                target = r
+                break
+        if target is None:
+            m["error"] = "사고내역 시트에 빈 행이 없음(합계행 위에 행을 추가해 주세요)"
+            added.append(m)
+            continue
+        info = _claims_lookup_idx(idx, key)
+        if not info["policy"]:
+            f_name, f_policy = _claims_policy_by_farm_idx(idx, info["farm"] or m["farm"])
+            if f_policy:
+                info.update(policy=f_policy, farm=info["farm"] or f_name)
+        sets = {}
+        if m["occur"]:
+            sets[2] = ("n", (m["occur"] - dt.datetime(1899, 12, 30)).days)
+        sets[3] = ("s", _claims_fmt_id(m["animal"]))
+        sets[4] = ("s", info["farm"] or m["farm"])
+        if info["policy"] not in (None, ""):
+            pol = info["policy"]
+            sets[5] = ("n", pol) if isinstance(pol, (int, float)) else ("s", pol)
+        amt = info["amount"]
+        sets[7] = ("n", amt) if isinstance(amt, (int, float)) else ("s", "확인필요")
+        sets[9] = ("s", m["accident"])
+        if not cv(target, 12) and cv(target - 1, 12):
+            sets[12] = ("f", '"26-"&TEXT(ROW()-3,"000")')
+        claim_rows[target] = (sets, 0)
+        if info["mark"]:
+            sh, r, c = info["mark"]
+            mark_rows.setdefault(sh, {})[r] = (c, m["accident"])
+        used_rows.add(target)
+        existing.add(key)
+        m.update(row=target, info=info)
+        added.append(m)
+    if not claim_rows:
+        return None, added
+
+    zin = zipfile.ZipFile(io.BytesIO(content))
+    paths = _xl_sheet_paths(zin)
+    replaced = {}
+    styles = _XlRedStyles(zin.read("xl/styles.xml").decode("utf-8"))
+    # 사고내역: 날짜 칸 서식이 비어 있으면 윗행 서식을 따라감(기존 openpyxl 방식과 동일)
+    cpath = paths[CLAIMS_SHEET]
+    cxml = zin.read(cpath).decode("utf-8")
+    fallback = {r: _xl_row_styles(cxml, r - 1) for r in claim_rows}
+    replaced[cpath] = _xl_patch_sheet(cxml, claim_rows, styles, fallback).encode("utf-8")
+    del cxml
+    # 가입금액을 가져온 시트의 개체 행: 맨 끝 칸에 폐사·긴급출하, 그 행 A열~끝 칸 빨간 글씨
+    for sh, marks in mark_rows.items():
+        p = paths.get(sh)
+        if not p:
+            continue
+        sxml = zin.read(p).decode("utf-8")
+        rows_spec = {}
+        for r, (c, accident) in marks.items():
+            m = re.search(rf'<row r="{r}"[\s>/]', sxml)
+            has_val = False
+            if m:
+                gt = sxml.index(">", m.start())
+                if sxml[gt - 1] != "/":
+                    body = sxml[gt + 1:sxml.index("</row>", m.start())]
+                    cm = re.search(rf'<c r="{_xl_col_letter(c)}{r}"[^>]*?>(.*?)</c>', body, re.S)
+                    has_val = bool(cm and re.search(r"<v>[^<]+</v>|<t[^>]*>[^<]+</t>|<f>", cm.group(1)))
+            rows_spec[r] = ({} if has_val else {c: ("s", accident)}, c)
+        replaced[p] = _xl_patch_sheet(sxml, rows_spec, styles).encode("utf-8")
+        del sxml
+    if styles.changed():
+        replaced["xl/styles.xml"] = styles.dump().encode("utf-8")
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = replaced.pop(item.filename, None)
+            zout.writestr(item, data if data is not None else zin.read(item.filename))
+    zin.close()
+    return out.getvalue(), added
+
+
 def _claims_run_once() -> list[dict] | None:
     """한 번 실행. 기재한 건 목록(없으면 []), 드라이브 연결이 안 되면 None."""
     mails = _claims_fetch_mails()
@@ -4711,19 +5075,19 @@ def _claims_run_once() -> list[dict] | None:
     content = _gdrive_download_file(service, CLAIMS_XLSX_FILE_ID)
     if not content:
         return None
-    wb = openpyxl.load_workbook(io.BytesIO(content))
-    added = _claims_apply(wb, mails)
-    if any("row" in a for a in added):
+    # 파일 전체를 openpyxl로 열지 않고(메모리 512MB 초과로 봇이 재시작되던 문제, 2026-12-03)
+    # 필요한 행만 XML로 고침 → _claims_apply_lite
+    new_bytes, added = _claims_apply_lite(content, mails)
+    del content
+    if new_bytes is not None and any("row" in a for a in added):
         # 다운로드한 뒤에 다른 곳(PC 엑셀 등)에서 파일이 바뀌었으면 덮어쓰지 않고 다음 차례에 다시 시도
         now_md5 = service.files().get(fileId=CLAIMS_XLSX_FILE_ID, fields="md5Checksum").execute().get("md5Checksum")
         if now_md5 != meta.get("md5Checksum"):
             logger.info("사고접수: 저장 직전 파일이 바뀌어 이번 차례는 건너뜀")
             return []
-        buf = io.BytesIO()
-        wb.save(buf)
         res = service.files().update(
             fileId=CLAIMS_XLSX_FILE_ID,
-            media_body=_gdrive_media(buf.getvalue(), mimetype=_XLSX_MIMETYPE),
+            media_body=_gdrive_media(new_bytes, mimetype=_XLSX_MIMETYPE),
             fields="md5Checksum",
         ).execute()
         _claims_state["last_md5"] = res.get("md5Checksum")
