@@ -4682,10 +4682,15 @@ def _claims_apply(wb, mails: list[dict]) -> list[dict]:
         ws.cell(target, 9).value = m["accident"]
         if not ws.cell(target, 12).value and ws.cell(target - 1, 12).value:
             ws.cell(target, 12).value = '="26-"&TEXT(ROW()-3,"000")'
-        if info["mark"]:
-            # 가입금액을 가져온 시트(4월갱신시개체별 U열 / 월별추징 T열)의 해당 개체 행:
+        mark_list = [info["mark"]] if info["mark"] else []
+        if "4월갱신시개체별" in wb.sheetnames:  # 계약기간지속 개체도 4월갱신시개체별 행에 표시(2026-12-07)
+            for row in wb["4월갱신시개체별"].iter_rows(min_row=2):
+                if (len(row) > 20 and _claims_norm_id(row[3].value) == key
+                        and ("4월갱신시개체별", row[20].coordinate) not in mark_list):
+                    mark_list.append(("4월갱신시개체별", row[20].coordinate))
+        for sh, coord in mark_list:
+            # 개체가 들어 있는 시트(4월갱신시개체별 U열 / 월별추징 T열)의 해당 개체 행:
             # 맨 끝 칸에 폐사·긴급출하를 적고, 그 행 전체(A열~끝 칸)를 빨간 글씨로 바꿈(기존 표시 방식과 동일)
-            sh, coord = info["mark"]
             mark_cell = wb[sh][coord]
             if mark_cell.value in (None, ""):
                 mark_cell.value = m["accident"]
@@ -4894,10 +4899,13 @@ def _claims_index(wb_ro) -> dict:
     """read_only 통합문서에서 조회용 색인을 한 번에 만듦(시트를 한 줄씩 읽어서 메모리를 거의 안 씀)."""
     def g(row, i):
         return row[i] if i < len(row) else None
-    idx = {"apr": {}, "chu": [], "farm_by_mgmt": {}, "farm_rows": [], "claims": []}
+    idx = {"apr": {}, "apr_rows": {}, "chu": [], "farm_by_mgmt": {}, "farm_rows": [], "claims": []}
     if "4월갱신시개체별" in wb_ro.sheetnames:
         for r, row in enumerate(wb_ro["4월갱신시개체별"].iter_rows(min_row=2, max_col=21, values_only=True), start=2):
             k = _claims_norm_id(g(row, 3))
+            # 사고 표시용: 4월갱신시개체별의 개체 행은 '계약기간지속'이어도 모두 기억(2026-12-07)
+            if k and len(k) >= 9:
+                idx["apr_rows"].setdefault(k, []).append(("4월갱신시개체별", r, 21))
             if k and k not in idx["apr"] and "재가입" in str(g(row, 13) or "") and isinstance(g(row, 14), (int, float)):
                 idx["apr"][k] = {"farm": g(row, 12) or g(row, 4), "amount": g(row, 14), "mgmt": g(row, 11),
                                  "mark": ("4월갱신시개체별", r, 21)}
@@ -4920,7 +4928,16 @@ def _claims_index(wb_ro) -> dict:
 
 def _claims_lookup_idx(idx: dict, animal_norm: str) -> dict:
     """_claims_lookup과 같은 규칙(4월갱신 → 월별추징 → 농장리스트 증권번호)으로 색인에서 찾음."""
-    info = {"farm": None, "amount": None, "mgmt": None, "policy": None, "mark": None}
+    info = {"farm": None, "amount": None, "mgmt": None, "policy": None, "mark": None, "marks": []}
+    # 사고 표시는 가입금액을 가져온 시트 한 곳이 아니라, 개체가 들어 있는 4월갱신시개체별·월별추징
+    # 시트의 행 전부에 함(2026-12-07: '계약기간지속' 개체가 6월추징에만 표시되고
+    # 4월갱신시개체별에는 빨간색·폐사 표시가 빠졌던 문제)
+    marks = list(idx.get("apr_rows", {}).get(animal_norm, []))
+    for d in idx["chu"]:
+        h = d.get(animal_norm)
+        if h and h["mark"] not in marks:
+            marks.append(h["mark"])
+    info["marks"] = marks
     hit = idx["apr"].get(animal_norm)
     if hit:
         info.update(hit)
@@ -5010,8 +5027,7 @@ def _claims_apply_lite(content: bytes, mails: list[dict]) -> tuple:
         if not cv(target, 12) and cv(target - 1, 12):
             sets[12] = ("f", '"26-"&TEXT(ROW()-3,"000")')
         claim_rows[target] = (sets, 0)
-        if info["mark"]:
-            sh, r, c = info["mark"]
+        for sh, r, c in (info.get("marks") or ([info["mark"]] if info["mark"] else [])):
             mark_rows.setdefault(sh, {})[r] = (c, m["accident"])
         used_rows.add(target)
         existing.add(key)
