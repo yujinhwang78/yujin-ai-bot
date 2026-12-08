@@ -1963,6 +1963,10 @@ async def handle_cert_confirmation(update: Update, context: ContextTypes.DEFAULT
     if ":" not in data:
         await query.answer()
         return
+    if data.startswith("sjcode:"):
+        # ㈜세정 매장코드 불일치 고르기 버튼(2026-12-08)
+        await _sj_handle_code_callback(query)
+        return
     if data.startswith("sjdup:"):
         # ㈜세정 중복 확인 버튼 [덮어쓰기][새로 추가][무시] (2026-11-23)
         await _sj_handle_dup_callback(query)
@@ -5446,6 +5450,9 @@ def _sj_parse_request(file_bytes: bytes, filename: str = "") -> list | None:
                 "매장주소": _cell("F11") or fields.get("매장주소"),
                 "창고주소": _cell("F12") or fields.get("창고주소"),
             })
+            endo = _sj_xlsx_endorsement_code(ws)  # 배서번호 칸의 매장코드(2026-12-08)
+            if endo:
+                fields["_코드_배서번호"] = endo
             items.append({"kind": "추가", "brand": brand, "store_name": str(store).strip(), "fields": fields})
         elif n.startswith("해지_배서"):
             store = ws["D19"].value
@@ -5457,11 +5464,19 @@ def _sj_parse_request(file_bytes: bytes, filename: str = "") -> list | None:
                 "폐점일": ws["O16"].value or fields.get("폐점일"),
                 "평수": ws["D20"].value,
             })
+            endo = _sj_xlsx_endorsement_code(ws)
+            if endo:
+                fields["_코드_배서번호"] = endo
             items.append({"kind": "해지", "brand": brand, "store_name": str(store).strip(), "fields": fields})
         elif n.startswith("비금액_배서"):
             store = ws["F19"].value
             if store:
                 items.append({"kind": "비금액", "brand": brand, "store_name": str(store).strip(), "fields": {}})
+    # 엑셀 파일명의 매장코드는 추가/해지 매장이 1곳일 때만 그 매장 것으로 봄(2026-12-08)
+    real = [i for i in items if i["kind"] in ("추가", "해지")]
+    fcode = _sj_code_from_filename(filename)
+    if fcode and len(real) == 1:
+        real[0]["fields"]["_코드_파일명"] = fcode
     return items
 
 
@@ -5703,7 +5718,181 @@ def _sj_layout_request_fields(page) -> dict:
         v = krw(label)
         if v is not None:
             out[key] = v
+    # '배서번호 Endorcement No.' 칸에 매장코드(OLM7201 등)가 적혀 오는 경우(2026-12-08).
+    # 같은 줄에 값이 없으면 바로 아래 줄(칸 안에서 줄이 내려간 경우)까지 봄. '보험금액' 칸 글자는 뺌.
+    lines = t.split("\n")
+    for i, line in enumerate(lines):
+        if "배서번호" not in line:
+            continue
+        segs = [re.split(r"보험금액|Sum[ \t]*Insured", line.split("배서번호", 1)[1])[0]]
+        if i + 1 < len(lines):
+            segs.append(re.split(r"보험금액|Sum[ \t]*Insured|- ?PAR|- ?GL", lines[i + 1])[0])
+        for seg in segs:
+            codes = _sj_codes_in_text(seg)
+            if codes:
+                out["배서번호코드"] = codes[0]
+                break
+        break
     return out
+
+
+SEJUNG_CODE_CONFIRM_FILE = os.path.join(PERSIST_DIR, "sejung_code_confirm.json")
+
+
+def _sj_resolve_store_codes(items: list, request_files: list, subject: str) -> list:
+    """신청 매장마다 매장코드를 정함(2026-12-08 유진님 요청). 찾는 순서:
+      1. 신청서 본문의 '매장코드' 칸(엑셀 '리스트 복사용' 줄)
+      2. 첨부 파일명(_sj_code_from_filename) - 매장이 1곳이면 메일 제목 '(OLM7201)'도 같은 순위로 봄
+      3. '배서번호' 칸(진짜 배서번호처럼 숫자로 시작하는 값은 제외)
+      4. 위에서 못 찾으면 기존대로 통합관리리스트(최초가입전체리스트)에서 매장명으로(_sj_write_requests_to_master)
+    1~3에서 찾은 코드가 서로 다르면 코드를 비워 두고 [충돌 목록]을 돌려줌(텔레그램 버튼으로 고르게).
+    배서번호 칸에서만 찾은 경우 item['_code_note'] = '(배서번호 칸에서 확인)'."""
+    conflicts = []
+    real = [i for i in items if i.get("kind") in ("추가", "해지")]
+    subj_codes = list(dict.fromkeys(re.findall(r"\((" + _SJ_CODE_RX + r")\)", subject or "")))
+    for it in real:
+        f = it.setdefault("fields", {})
+        body = str(f.get("매장코드") or "").strip().upper() or None
+        if body and not re.fullmatch(_SJ_CODE_RX, body):
+            body = None
+        fname = f.pop("_코드_파일명", None)
+        if not fname and len(real) == 1:
+            fcodes = {c for c in (_sj_code_from_filename(fn) for fn, _ in request_files) if c}
+            if len(fcodes) == 1:
+                fname = fcodes.pop()
+            elif len(subj_codes) == 1:
+                fname = subj_codes[0]
+        endo = f.pop("_코드_배서번호", None)
+        sources = [("본문", body), ("파일명", fname), ("배서번호", endo)]
+        found = [(s, c) for s, c in sources if c]
+        distinct = list(dict.fromkeys(c for _, c in found))
+        if len(distinct) == 1:
+            f["매장코드"] = distinct[0]
+            if not body and not fname:
+                it["_code_note"] = "(배서번호 칸에서 확인)"
+        elif len(distinct) > 1:
+            f.pop("매장코드", None)
+            it["_code_conflict"] = found
+            conflicts.append(it)
+    return conflicts
+
+
+def _sj_code_keyboard(cid: str, options: list) -> InlineKeyboardMarkup:
+    row = [InlineKeyboardButton(code, callback_data=f"sjcode:{cid}:{i}") for i, code in enumerate(options)]
+    return InlineKeyboardMarkup([row, [InlineKeyboardButton("비워두기", callback_data=f"sjcode:{cid}:x")]])
+
+
+def _sj_apply_store_code(entry: dict, code: str) -> str:
+    """고른 매장코드를 통합관리리스트의 그 매장 줄(가장 아래쪽 같은 매장 줄)에 적고, 기억해 둔 신청 정보에도 반영."""
+    service = _get_gdrive_service()
+    root = _sj_find_root(service) if service else None
+    master = _sj_find_master(service, root) if root else None
+    if master is None:
+        return "❌ 드라이브 통합관리리스트를 못 찾아 적지 못했어요."
+    wb = openpyxl.load_workbook(io.BytesIO(_gdrive_download_file(service, master["id"])), data_only=False)
+    ws, header = _sj_master_sheet(wb, entry["brand"], entry["kind"])
+    ncol, ccol = header.get("매장명"), header.get("매장코드")
+    if not (ws and ncol and ccol):
+        return "❌ 통합관리리스트에서 매장명/매장코드 칸을 못 찾았어요."
+    key = _sj_store_key(entry["store_name"])
+    row = None
+    for r in range(4, ws.max_row + 1):
+        if _sj_store_key(ws.cell(row=r, column=ncol).value) == key:
+            row = r
+    if row is None:
+        return f"⚠️ 통합관리리스트에서 '{entry['store_name']}' 줄을 못 찾았어요. 매장코드 {code}를 직접 적어 주세요."
+    ws.cell(row=row, column=ccol).value = code
+    out = io.BytesIO()
+    wb.save(out)
+    if not _save_brand_master_to_drive(master["id"], out.getvalue()):
+        return "❌ 통합관리리스트 저장에 실패했어요."
+    req = _sj_find_request(entry["brand"], entry["store_name"])
+    if req:
+        req.setdefault("fields", {})["매장코드"] = code
+        _sj_remember_request(req, req.get("sender_email"), req.get("sender_name"), req.get("filename") or "")
+    return f"✅ {entry['store_name']}: 매장코드 {code}를 {ws.title} {row}행에 적었어요."
+
+
+async def _sj_handle_code_callback(query) -> None:
+    """매장코드 불일치 버튼 처리. callback_data = 'sjcode:<id>:<번호|x>'"""
+    await query.answer()
+    try:
+        _, cid, pick = (query.data or "").split(":", 2)
+    except ValueError:
+        return
+    waiting = _sj_load(SEJUNG_CODE_CONFIRM_FILE, {})
+    entry = waiting.pop(cid, None)
+    if entry is None:
+        await query.edit_message_text("이미 처리됐거나 없는 확인 요청이에요.")
+        return
+    _sj_save(SEJUNG_CODE_CONFIRM_FILE, waiting)
+    head = f"{entry['brand']} {entry['kind']} {entry['store_name']}"
+    if pick == "x":
+        await query.edit_message_text(f"{head}: 매장코드는 비워 뒀어요. 필요하면 리스트에 직접 적어 주세요.")
+        return
+    code = entry["options"][int(pick)]
+    try:
+        msg = await asyncio.to_thread(_sj_apply_store_code, entry, code)
+    except Exception as e:
+        logger.exception("매장코드 반영 중 오류")
+        where = _sj_err_where()
+        waiting = _sj_load(SEJUNG_CODE_CONFIRM_FILE, {})
+        waiting[cid] = entry
+        _sj_save(SEJUNG_CODE_CONFIRM_FILE, waiting)
+        await query.edit_message_text(
+            f"⚠️ {head} 매장코드 반영 중 오류: {type(e).__name__} ({where}): {str(e)[:120]}\n다시 눌러 주세요.",
+            reply_markup=_sj_code_keyboard(cid, entry["options"]),
+        )
+        return
+    await query.edit_message_text(f"{head}\n{msg}")
+
+
+async def _sj_ask_code_conflicts(bot, conflicts: list) -> None:
+    """매장코드 불일치 건마다 '매장코드 불일치: 본문 OOO / 배서번호 OOO' + 고르기 버튼을 보냄."""
+    if not conflicts:
+        return
+    waiting = _sj_load(SEJUNG_CODE_CONFIRM_FILE, {})
+    for it in conflicts:
+        found = it.get("_code_conflict") or []
+        options = list(dict.fromkeys(c for _, c in found))
+        cid = uuid.uuid4().hex[:10]
+        waiting[cid] = {"brand": it.get("brand") or "", "kind": it["kind"], "store_name": it["store_name"],
+                        "options": options, "at": dt.datetime.now(KST).isoformat()}
+        _sj_save(SEJUNG_CODE_CONFIRM_FILE, waiting)
+        await _send_message_retrying(
+            bot, ALLOWED_USER_ID,
+            f"⚠️ 매장코드 불일치: {' / '.join(f'{s} {c}' for s, c in found)}\n"
+            f"({it.get('brand') or ''} {it['kind']} {it['store_name']} - 리스트에는 코드를 비워 두고 적었어요. "
+            "맞는 코드를 눌러 주세요.)",
+            reply_markup=_sj_code_keyboard(cid, options),
+        )
+
+
+def _sj_codes_in_text(s) -> list:
+    """글자 안에서 매장코드 모양(_SJ_CODE_RX)만 뽑음(2026-12-08). 영문으로 시작해야 하므로
+    숫자로 시작하는 진짜 증권·배서번호(310D260840, 001 등)는 매장코드로 보지 않음.
+    서로 다른 코드가 2개 이상 섞여 있으면 어느 것인지 알 수 없어 빈 목록."""
+    found = re.findall(r"(?<![A-Za-z0-9])(" + _SJ_CODE_RX + r")(?![A-Za-z0-9])", str(s or ""))
+    uniq = list(dict.fromkeys(found))
+    return uniq if len(uniq) == 1 else []
+
+
+def _sj_xlsx_endorsement_code(ws) -> str | None:
+    """엑셀 신청서 시트의 '배서번호 Endorcement No.' 칸 오른쪽 값에서 매장코드를 뽑음(2026-12-08).
+    양식마다 칸 위치가 조금씩 달라서 '배서번호' 글자를 찾아 같은 줄 오른쪽('보험금액' 칸 전까지)을 봄."""
+    for row in ws.iter_rows(min_row=1, max_row=20):
+        for c in row:
+            if isinstance(c.value, str) and "배서번호" in c.value:
+                vals = []
+                for x in ws[c.row]:
+                    if x.column <= c.column or x.value in (None, ""):
+                        continue
+                    if isinstance(x.value, str) and ("보험금액" in x.value or "Sum Insured" in x.value):
+                        break
+                    vals.append(str(x.value))
+                codes = _sj_codes_in_text(" ".join(vals))
+                return codes[0] if codes else None
+    return None
 
 
 def _sj_parse_request_pdf(file_bytes: bytes, filename: str | None = None) -> list:
@@ -5778,8 +5967,11 @@ def _sj_parse_request_pdf(file_bytes: bytes, filename: str | None = None) -> lis
                 f["폐점일"] = effective or start
         if not store and file_store and len(pages) == 1:
             store = file_store  # 한 장짜리 신청서는 파일명의 매장명을 씀
+        # 매장코드 후보(2026-12-08): 어디서 찾았는지 따로 담아 두고 _sj_resolve_store_codes에서 정함
         if file_code and len(pages) == 1:
-            f["매장코드"] = file_code  # 신청서 파일명 'WMO0171_매장명_날짜.pdf'의 매장코드(2026-11-24)
+            f["_코드_파일명"] = file_code  # 신청서 파일명 'WMO0171_매장명_날짜.pdf'의 매장코드
+        if lay.get("배서번호코드"):
+            f["_코드_배서번호"] = lay["배서번호코드"]
         if not store and not addr:
             continue  # 매장명·주소가 다 빈 장은 양식만 붙어 온 빈 장으로 봄
         if addr:
@@ -6218,8 +6410,11 @@ def _sj_write_requests_to_master(items: list, sender_name: str | None) -> list:
                 if item["kind"] == "추가" and k == "매장주소":
                     continue  # 추가 건 주소는 신청서의 새 소재지를 씀
                 values[k] = v
-            values.update({k: _sj_json_value(v) for k, v in (item.get("fields") or {}).items()})
+            values.update({k: _sj_json_value(v) for k, v in (item.get("fields") or {}).items()
+                           if not str(k).startswith("_")})
             values["매장명"] = item["store_name"]
+            if item.get("_code_conflict"):
+                values.pop("매장코드", None)  # 신청서 안의 코드끼리 달라서 물어보는 중 -> 리스트 코드도 넣지 않음
             dup = _sj_find_dup(wb, item["brand"], item["kind"], values)
             if dup["status"] == "same":
                 item["_dup"] = "same"
@@ -6241,7 +6436,12 @@ def _sj_write_requests_to_master(items: list, sender_name: str | None) -> list:
             where = _sj_write_master(wb, item["brand"], item["kind"], values, update_match=False)
             item["_dup"] = "new"
             wrote = True
-            msgs.append(f"✅ {item['kind']} {item['store_name']}: 통합관리리스트 {where}에 적었어요.")
+            code_txt = ""
+            if values.get("매장코드"):
+                code_txt = f" 매장코드 {values['매장코드']}" + (f" {item['_code_note']}" if item.get("_code_note") else "")
+            elif item.get("_code_conflict"):
+                code_txt = " 매장코드는 불일치라 비워 둠(아래 버튼)"
+            msgs.append(f"✅ {item['kind']} {item['store_name']}: 통합관리리스트 {where}에 적었어요.{code_txt}")
         _sj_save(SEJUNG_DUP_CONFIRM_FILE, confirm_waiting)
         if wrote:
             out = io.BytesIO()
@@ -6941,15 +7141,9 @@ async def _sj_process_request(bot, attachments: list, subject: str, body: str,
     # 매장명을 제대로 못 읽은 건('~ 일간' 같은 양식 글자 등)은 리스트에 적지 않고 알림(2026-11-24)
     bad_names = [i for i in items if not _sj_valid_store_name(i.get("store_name"))]
     items = [i for i in items if _sj_valid_store_name(i.get("store_name"))]
-    # 매장코드가 비어 있으면 메일 제목 '(OLM7201)'이나 첨부 파일명에서 채움(2026-11-26)
-    # 코드가 딱 1개이고 코드 없는 매장도 1곳일 때만(여러 매장이면 엉뚱한 코드가 붙을 수 있어서)
-    no_code = [i for i in items if i.get("kind") in ("추가", "해지")
-               and not str((i.get("fields") or {}).get("매장코드") or "").strip()]
-    if len(no_code) == 1:
-        codes = set(re.findall(r"\((" + _SJ_CODE_RX + r")\)", subject or ""))
-        codes |= {c for c in (_sj_code_from_filename(fn) for fn, _ in request_files) if c}
-        if len(codes) == 1:
-            no_code[0].setdefault("fields", {})["매장코드"] = codes.pop()
+    # 매장코드 정하기(2026-12-08): 1.본문 '매장코드' 칸 → 2.첨부 파일명(·메일 제목) → 3.'배서번호' 칸
+    # → 4.(없으면) 통합관리리스트에서 매장명으로. 1~3이 서로 다르면 고르지 않고 버튼으로 물어봄.
+    code_conflicts = _sj_resolve_store_codes(items, request_files, subject)
     # 2단계(2026-11-23): 한 파일 안에 같은 매장이 두 번 적혀 온 경우 한 번만 처리
     items, dropped = _sj_dedupe_items(items)
     # 통합관리리스트 기재(같은 건이 있으면 ①건너뜀 ②확인 버튼 ③새로 기재 - item['_dup']에 결과)
@@ -7057,6 +7251,8 @@ async def _sj_process_request(bot, attachments: list, subject: str, body: str,
         f"\n\n첨부 {len(attachments)}개({files})를 그대로 붙여서 처브 담당자 {len(CHUBB_RECIPIENTS)}명에게 보낼까요?",
         reply_markup=_queue_confirm_keyboard(cert_id),
     )
+    # 매장코드 불일치(본문/파일명/배서번호가 서로 다름)는 고르기 버튼으로 확인(2026-12-08)
+    await _sj_ask_code_conflicts(bot, [i for i in code_conflicts if i.get("_dup") in ("new", "confirm")])
     # ② 일자·금액이 다른 매장은 하나씩 [덮어쓰기][새로 추가][무시] 버튼으로 확인
     for i in confirm_items:
         c = i["_confirm"]
