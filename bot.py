@@ -5183,6 +5183,11 @@ async def check_livestock_claims(context: ContextTypes.DEFAULT_TYPE) -> None:
             f" / 가입금액 {amt} / 증권 {info['policy'] or '확인필요'}"
             + (f" / 사유 {a['reason']}" if a.get("reason") else "")
         )
+        # 개체가 계약리스트 어디에 있는지(시트·행) 함께 알려줌 (2026-12-14)
+        locs = info.get("marks") or ([info["mark"]] if info.get("mark") else [])
+        loc_txt = ", ".join(
+            f"「{m[0]}」 {re.sub(r'^[A-Z]+', '', str(m[1]))}행" for m in locs if m and len(m) >= 2)
+        lines.append(f"   📍 리스트 위치: {loc_txt}" if loc_txt else "   📍 리스트 위치: 개체 못 찾음(확인필요)")
     lines.append("사고접수번호·처리경과는 직접 입력해 주세요.")
     await _send_message_retrying(context.bot, ALLOWED_USER_ID, "\n".join(lines))
 
