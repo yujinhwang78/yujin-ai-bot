@@ -1963,6 +1963,10 @@ async def handle_cert_confirmation(update: Update, context: ContextTypes.DEFAULT
     if ":" not in data:
         await query.answer()
         return
+    if data.startswith("sjaw:"):
+        # ㈜세정 증명서 담당자 [담당자 지정]/[직접 처리함] 버튼(2026-12-18)
+        await _sj_handle_await_callback(query)
+        return
     if data.startswith("sjcode:"):
         # ㈜세정 매장코드 불일치 고르기 버튼(2026-12-08)
         await _sj_handle_code_callback(query)
@@ -8276,8 +8280,10 @@ async def _sj_handle_cert_file(bot, filename: str, pdf_bytes: bytes, mail_body: 
     elif target:
         await _sj_queue_to_sejung(bot, target, store, kind, brand, filename, pdf_bytes,
                                   (req or {}).get("sender_name") or target, refund_date)
+    elif _sj_self_key(brand, kind, store) in _sj_load(SEJUNG_SELF_HANDLED_FILE, {}):
+        pass  # [직접 처리함]으로 표시한 매장은 다시 묻지 않음(2026-12-18)
     else:
-        # 담당자를 모르면 유진님께 물어봄 - 답장(이름 또는 이메일)을 받으면 그때 발송 준비
+        # 담당자를 모르면 유진님께 [담당자 지정]/[직접 처리함] 버튼으로 물어봄(2026-12-18, 예전엔 자유 답장)
         os.makedirs(SEJUNG_AWAIT_DIR, exist_ok=True)
         path = os.path.join(SEJUNG_AWAIT_DIR, f"{digest}.pdf")
         with open(path, "wb") as f:
@@ -8292,15 +8298,26 @@ async def _sj_handle_cert_file(bot, filename: str, pdf_bytes: bytes, mail_body: 
                     os.remove(w.get("path") or "")
                 except OSError:
                     pass
-        awaiting.append({"store": store, "kind": kind, "brand": brand, "filename": filename, "path": path,
+        wid = digest[:12]
+        awaiting.append({"id": wid, "store": store, "kind": kind, "brand": brand, "filename": filename, "path": path,
                          "refund_date": refund_date, "asked_at": dt.datetime.now().timestamp()})
         _sj_save(SEJUNG_AWAIT_FILE, awaiting)
         await _send_message_retrying(
             bot, ALLOWED_USER_ID,
             f"❓ '{store}' {kind_label}를 보낼 ㈜세정 담당자를 모르겠어요(신청서가 메일로 온 기록이 없어요). "
-            "담당자 이름이나 이메일을 답장으로 보내주세요.",
+            "아래 버튼으로 골라 주세요.",
+            reply_markup=_sj_await_keyboard(wid),
         )
     return True
+
+
+def _sj_ensure_await_id(awaiting: list, idx: int) -> str:
+    """예전에 쌓인 대기 건(id 없음)에도 버튼용 id를 붙여 저장."""
+    w = awaiting[idx]
+    if not w.get("id"):
+        w["id"] = hashlib.sha1(f"{w.get('path')}{w.get('store')}".encode()).hexdigest()[:12]
+        _sj_save(SEJUNG_AWAIT_FILE, awaiting)
+    return w["id"]
 
 
 async def sejung_waiting_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -8353,7 +8370,115 @@ async def sejung_cancel_wait_command(update: Update, context: ContextTypes.DEFAU
     )
 
 
-_SJ_CANCEL_RE = re.compile(r"직접\s*보냈|이미\s*보냈|보냈어|보냈습니다|보냈음|안\s*보내|보내지\s*마|취소|필요\s*없")
+# '내가 직접 처리' 뜻의 답(2026-12-18 보강: '직접 보낼게', '내가 보낼게', '처리했어', '됐어'를 못 알아듣고
+# '내가'·'직접'을 담당자 이름으로 착각해 계속 대기하던 문제)
+_SJ_CANCEL_RE = re.compile(
+    r"직접\s*(?:보냈|보낼|보내|처리|할게|할께|함)|내가\s*(?:직접\s*)?(?:보냈|보낼|보내|처리|할게|할께)"
+    r"|이미\s*보냈|보냈어|보냈습니다|보냈음|처리\s*(?:했|함|완료|됐)|^\s*됐어|됐습니다|안\s*보내|보내지\s*마"
+    r"|취소|필요\s*없"
+)
+SEJUNG_SELF_HANDLED_FILE = os.path.join(PERSIST_DIR, "sejung_self_handled.json")
+
+
+def _sj_registered_name(text: str) -> str | None:
+    """답 문장 안에서 /contacts에 등록된 담당자 이름만 찾음(2026-12-18). 등록 안 된 단어('내가', '직접' 등)는
+    이름으로 보지 않음. 여러 개면 긴 이름 우선."""
+    t = (text or "").replace(" ", "")
+    for name in sorted(_load_contacts().keys(), key=len, reverse=True):
+        if name and name in t:
+            return name
+    return None
+
+
+def _sj_self_key(brand, kind, store) -> str:
+    return f"{brand or ''}|{kind or ''}|{_sj_store_key(store)}"
+
+
+def _sj_mark_self_handled(item: dict) -> None:
+    """[직접 처리함]/직접 처리 답을 받은 매장은 다시 묻지 않도록 기록."""
+    done = _sj_load(SEJUNG_SELF_HANDLED_FILE, {})
+    done[_sj_self_key(item.get("brand"), item.get("kind"), item.get("store"))] = dt.datetime.now(KST).isoformat()
+    _sj_save(SEJUNG_SELF_HANDLED_FILE, done)
+
+
+def _sj_await_keyboard(wid: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("👤 담당자 지정", callback_data=f"sjaw:pick:{wid}"),
+        InlineKeyboardButton("✋ 직접 처리함", callback_data=f"sjaw:self:{wid}"),
+    ]])
+
+
+def _sj_drop_awaiting(awaiting: list, idx: int) -> dict:
+    item = awaiting.pop(idx)
+    _sj_save(SEJUNG_AWAIT_FILE, awaiting)
+    try:
+        os.remove(item.get("path") or "")
+    except OSError:
+        pass
+    return item
+
+
+async def _sj_send_awaited(bot, awaiting: list, idx: int, target: str, who: str) -> str:
+    """대기 중이던 증명서를 지정한 담당자 앞으로 발송 대기에 올림. 결과 문구 반환."""
+    item = awaiting[idx]
+    try:
+        with open(item["path"], "rb") as f:
+            pdf_bytes = f.read()
+    except OSError:
+        _sj_drop_awaiting(awaiting, idx)
+        return "⚠️ 대기 중이던 증명서 파일을 찾지 못했어요. 처브 메일에서 직접 보내주세요."
+    _sj_drop_awaiting(awaiting, idx)
+    await _sj_queue_to_sejung(bot, target, item["store"], item["kind"], item["brand"],
+                              item["filename"], pdf_bytes, who, item.get("refund_date"))
+    return f"📨 '{item['store']}' → {who}({target}) 앞으로 발송 준비했어요(확인 버튼을 눌러 보내세요)."
+
+
+async def _sj_handle_await_callback(query) -> None:
+    """담당자를 모르는 증명서의 [담당자 지정]/[직접 처리함] 버튼(2026-12-18).
+    callback_data: sjaw:pick:<id> / sjaw:self:<id> / sjaw:to:<id>:<연락처 번호>"""
+    await query.answer()
+    parts = (query.data or "").split(":")
+    if len(parts) < 3:
+        return
+    action, wid = parts[1], parts[2]
+    awaiting = _sj_load(SEJUNG_AWAIT_FILE, [])
+    idx = next((i for i, w in enumerate(awaiting) if w.get("id") == wid), None)
+    if idx is None:
+        await query.edit_message_text("이미 처리됐거나 없는 대기 건이에요.")
+        return
+    store = awaiting[idx]["store"]
+    try:
+        if action == "self":
+            item = _sj_drop_awaiting(awaiting, idx)
+            _sj_mark_self_handled(item)
+            await query.edit_message_text(f"{store}은(는) 직접 처리하신 걸로 할게요. 메일은 안 보낼게요.")
+        elif action == "pick":
+            names = sorted(_load_contacts().keys())
+            if not names:
+                await query.edit_message_text(
+                    f"'{store}': 등록된 담당자가 없어요. /setcontact 이름 이메일 로 등록하거나 이메일을 답장으로 보내주세요.",
+                    reply_markup=_sj_await_keyboard(wid))
+                return
+            btns = [InlineKeyboardButton(n, callback_data=f"sjaw:to:{wid}:{i}") for i, n in enumerate(names)]
+            rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+            rows.append([InlineKeyboardButton("✋ 직접 처리함", callback_data=f"sjaw:self:{wid}")])
+            await query.edit_message_text(
+                f"'{store}' 증명서를 보낼 담당자를 골라 주세요. (목록에 없으면 이메일을 답장으로 보내주세요)",
+                reply_markup=InlineKeyboardMarkup(rows))
+        elif action == "to" and len(parts) >= 4:
+            contacts = _load_contacts()
+            names = sorted(contacts.keys())
+            i = int(parts[3])
+            if i >= len(names) or not contacts.get(names[i]):
+                await query.edit_message_text("담당자 목록이 바뀌었어요. 다시 골라 주세요.", reply_markup=_sj_await_keyboard(wid))
+                return
+            msg = await _sj_send_awaited(query.get_bot(), awaiting, idx, contacts[names[i]], names[i])
+            await query.edit_message_text(msg)
+    except Exception as e:
+        logger.exception("담당자 지정 버튼 처리 중 오류")
+        await query.edit_message_text(
+            f"⚠️ '{store}' 처리 중 오류: {type(e).__name__} ({_sj_err_where()}): {str(e)[:120]}",
+            reply_markup=_sj_await_keyboard(wid))
 
 
 def _sj_name_from_reply(text: str) -> str:
@@ -8418,51 +8543,32 @@ async def _sj_handle_await_contact_reply(update: Update, user_text: str) -> bool
         return False  # 신청서 접수자 질문에 대한 답이면 그쪽 처리로 넘김
     idx = _sj_pick_waiting(update, awaiting, "store")
     item = awaiting[idx]
-    # '직접 보냈어', '안 보내도 돼', '취소' 같은 답이면 발송 대기를 취소(2026-11-16 유진님 요청)
+    # '직접 보낼게', '내가 보낼게', '처리했어', '됐어', '안 보내도 돼', '취소' 같은 답이면 내가 직접 처리로 보고
+    # 대기 해제 + 다시 묻지 않음(2026-11-16 요청, 2026-12-18 보강). 답장은 한 줄만.
     if _SJ_CANCEL_RE.search(text):
-        awaiting.pop(idx)
-        _sj_save(SEJUNG_AWAIT_FILE, awaiting)
-        try:
-            os.remove(item["path"])
-        except OSError:
-            pass
-        await update.message.reply_text(f"🗑 '{item['store']}' 증명서 발송 대기를 취소했어요(직접 보내신 걸로 처리).")
-        if awaiting:
-            await update.message.reply_text(f"남은 대기 건: {', '.join(w['store'] for w in awaiting)}")
+        _sj_drop_awaiting(awaiting, idx)
+        _sj_mark_self_handled(item)
+        await update.message.reply_text(f"{item['store']}은(는) 직접 처리하신 걸로 할게요. 메일은 안 보낼게요.")
         return True
     email_match = re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", text)
-    target, who = None, text
+    target, who = None, None
     if email_match:
-        target = email_match.group(0)
+        target = who = email_match.group(0)
     else:
-        who = _sj_name_from_reply(text)
-        contacts = _load_contacts()
-        target = contacts.get(_norm_contact_name(who))
+        # /contacts에 등록된 이름일 때만 담당자로 받음(2026-12-18: '내가', '직접'을 이름으로 착각하던 문제)
+        who = _sj_registered_name(text)
+        target = _load_contacts().get(who) if who else None
         if target and _is_own_address(target):
             target = None
     if not target:
         await update.message.reply_text(
-            f"'{who}' 담당자의 이메일이 등록돼 있지 않아요. 이메일 주소를 그대로 보내주시거나, "
-            "/setcontact 이름 이메일 로 등록한 뒤 이름을 다시 보내주세요. "
-            f"(대기 중인 건: {item['store']})"
+            f"등록된 담당자 이름을 찾지 못했어요('{item['store']}' 대기 중). 아래 버튼으로 담당자를 고르거나, "
+            "이메일 주소를 그대로 보내주세요. 직접 보내셨으면 [직접 처리함]을 눌러 주세요.",
+            reply_markup=_sj_await_keyboard(item.get("id") or _sj_ensure_await_id(awaiting, idx)),
         )
         return True
-    try:
-        with open(item["path"], "rb") as f:
-            pdf_bytes = f.read()
-    except OSError:
-        awaiting.pop(idx)
-        _sj_save(SEJUNG_AWAIT_FILE, awaiting)
-        await update.message.reply_text("⚠️ 대기 중이던 증명서 파일을 찾지 못했어요. 처브 메일에서 직접 보내주세요.")
-        return True
-    awaiting.pop(idx)
-    _sj_save(SEJUNG_AWAIT_FILE, awaiting)
-    try:
-        os.remove(item["path"])
-    except OSError:
-        pass
-    await _sj_queue_to_sejung(update.get_bot(), target, item["store"], item["kind"], item["brand"],
-                              item["filename"], pdf_bytes, who, item.get("refund_date"))
+    msg = await _sj_send_awaited(update.get_bot(), awaiting, idx, target, who)
+    await update.message.reply_text(msg)
     if awaiting:
         # 다음에 실제로 처리될 건(가장 최근 건)을 묻고, 그 건을 '마지막으로 물어본 건'으로 표시
         nxt = awaiting[_sj_latest_waiting(awaiting)]
@@ -8470,8 +8576,9 @@ async def _sj_handle_await_contact_reply(update: Update, user_text: str) -> bool
         _sj_save(SEJUNG_AWAIT_FILE, awaiting)
         others = [w["store"] for w in awaiting if w is not nxt]
         await update.message.reply_text(
-            f"다음으로 '{nxt['store']}' 담당자도 알려주세요. 직접 보내셨으면 '{nxt['store']} 직접 보냈어'라고 답해주세요."
-            + (f"\n(그 밖의 대기 건: {', '.join(others)} - 매장명과 이름을 같이 보내주시면 그 건으로 처리해요)" if others else "")
+            f"다음으로 '{nxt['store']}' 담당자도 골라 주세요."
+            + (f"\n(그 밖의 대기 건: {', '.join(others)})" if others else ""),
+            reply_markup=_sj_await_keyboard(_sj_ensure_await_id(awaiting, _sj_latest_waiting(awaiting))),
         )
     return True
 
