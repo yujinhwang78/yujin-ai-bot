@@ -4542,7 +4542,8 @@ def _claims_parse_mail(body: str) -> dict | None:
     m2 = re.search(r"\(([^)]+)\)", kind)
     accident = (m2.group(1) if m2 else kind).strip() or kind
     return {"kind": kind, "accident": accident, "farm": farm, "animal": animal,
-            "occur": occur, "reason": reason}
+            "occur": occur, "reason": reason, "received": grab("접수\\s*시각"),
+            "contact": grab("담당자\\s*및\\s*연락처") or grab("담당자"), "occur_text": date_s}
 
 
 def _claims_fetch_mails() -> list[dict]:
@@ -4980,6 +4981,63 @@ def _claims_policy_by_farm_idx(idx: dict, farm_name) -> tuple:
     return None, None
 
 
+def _claims_farm_addr_idx(idx: dict, info: dict, mail_farm) -> dict:
+    """농장리스트에서 사고농장 주소를 찾음(2026-12-29). C=농장, N=축산업허가증 주소(이것만 씀), O=농장관리번호.
+    메일 농장명과 계약리스트 농장명이 다르면(농장 이동 등) 메일 농장명과 똑같은 농장을 우선함.
+    주소가 하나로 정해지지 않으면 addr를 비워 둠. {"farm", "addr", "mismatch"}"""
+    def txt(v):
+        return re.sub(r"\s+", " ", str(v or "")).strip()
+
+    def base(v):
+        return re.sub(r"농장|[\d\s]", "", str(v or ""))
+
+    def one(rows):
+        found = {txt(r[13]): txt(r[2]) for r in rows if txt(r[13])}
+        if len(found) != 1:
+            return None
+        addr, farm = next(iter(found.items()))
+        return {"farm": farm, "addr": addr, "mismatch": False}
+
+    def by_name(name):
+        return one([r for r in idx["farm_rows"] if txt(name) and txt(r[2]) == txt(name)])
+
+    listed, mailed = base(info.get("farm")), base(mail_farm)
+    mismatch = bool(listed and mailed and listed not in mailed and mailed not in listed)
+    hit = by_name(mail_farm) if mismatch else None
+    if hit:
+        return hit
+    if info.get("mgmt") is not None:
+        rows = [r for r in idx["farm_rows"] if r[14] is not None and txt(r[14]) == txt(info["mgmt"])]
+        hit = one(rows) or one([r for r in rows if txt(r[2]) == txt(info.get("farm"))])
+    hit = hit or by_name(info.get("farm")) or by_name(mail_farm)
+    if not hit:
+        return {"farm": txt(info.get("farm") or mail_farm), "addr": "", "mismatch": mismatch}
+    hit["mismatch"] = mismatch
+    return hit
+
+
+def _claims_detail_text(a: dict) -> str:
+    """사고접수 메일 내용 + 사고농장 주소를 메일과 같은 모양으로 정리한 알림(2026-12-29)."""
+    ad = a.get("farm_addr") or {}
+    lines = [
+        "📌 보험 접수 내용",
+        f"🕒 접수 시각: {a.get('received') or '확인필요'}",
+        f"🧑 담당자 및 연락처: {a.get('contact') or '확인필요'}",
+        f"📂 발생구분: {a.get('kind') or '확인필요'}",
+        f"🏡 발생농장: {a.get('farm') or '확인필요'}",
+    ]
+    name = f"({ad['farm']})" if ad.get("farm") else ""
+    lines.append(f"📍 농장 주소{name}: {ad.get('addr') or '확인필요'}")
+    if ad.get("mismatch"):
+        lines.append("⚠️ 메일 농장명과 계약리스트 농장명이 달라요. 주소를 확인해 주세요.")
+    lines += [
+        f"🐄 개체번호: {_claims_fmt_id(a['animal'])}",
+        f"📆 발생일자: {a.get('occur_text') or '확인필요'}",
+        f"📝 발생사유: {a.get('reason') or '-'}",
+    ]
+    return "\n".join(lines)
+
+
 def _claims_apply_lite(content: bytes, mails: list[dict]) -> tuple:
     """사고내역에 아직 없는 메일 건을 기재한 새 xlsx 바이트와 기재 목록을 돌려줌(새로 쓸 게 없으면 바이트는 None)."""
     wb_ro = openpyxl.load_workbook(io.BytesIO(content), read_only=True, data_only=False)
@@ -5039,7 +5097,7 @@ def _claims_apply_lite(content: bytes, mails: list[dict]) -> tuple:
             mark_rows.setdefault(sh, {})[r] = (c, m["accident"])
         used_rows.add(target)
         existing.add(key)
-        m.update(row=target, info=info)
+        m.update(row=target, info=info, farm_addr=_claims_farm_addr_idx(idx, info, m["farm"]))
         added.append(m)
     if not claim_rows:
         return None, added
@@ -5194,6 +5252,10 @@ async def check_livestock_claims(context: ContextTypes.DEFAULT_TYPE) -> None:
         lines.append(f"   📍 리스트 위치: {loc_txt}" if loc_txt else "   📍 리스트 위치: 개체 못 찾음(확인필요)")
     lines.append("사고접수번호·처리경과는 직접 입력해 주세요.")
     await _send_message_retrying(context.bot, ALLOWED_USER_ID, "\n".join(lines))
+    # 메일 내용 + 사고농장 주소·담당자 연락처를 건별로 한 번 더 보냄 (2026-12-29)
+    for a in added:
+        if "error" not in a:
+            await _send_message_retrying(context.bot, ALLOWED_USER_ID, _claims_detail_text(a))
 
 
 async def check_gdrive_health(context: ContextTypes.DEFAULT_TYPE) -> None:
